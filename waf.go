@@ -133,6 +133,27 @@ func (c *WAFClient) GetConfigVersion(ctx context.Context, siteID string, revisio
 	return &out, nil
 }
 
+// ConfigDiff is what changes to go from revision From to revision To.
+type ConfigDiff struct {
+	From    int            `json:"from"`
+	To      int            `json:"to"`
+	Changes []ConfigChange `json:"changes"`
+}
+
+// DiffConfigVersions returns the changes from against to revision: what going
+// back to revision would change. against = 0 means the active version.
+func (c *WAFClient) DiffConfigVersions(ctx context.Context, siteID string, revision, against int) (*ConfigDiff, error) {
+	path := fmt.Sprintf("/api/v1/tenants/%s/config/versions/%d/diff", url.PathEscape(siteID), revision)
+	if against > 0 {
+		path += "?against=" + strconv.Itoa(against)
+	}
+	var out ConfigDiff
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CurrentConfig returns the latest version with its snapshot: the security
 // configuration the site has now.
 func (c *WAFClient) CurrentConfig(ctx context.Context, siteID string) (*ConfigVersion, error) {
@@ -209,11 +230,30 @@ type RequestLog struct {
 	AttackTypes     []string          `json:"attack_types"`
 	BytesOut        int64             `json:"bytes_out"`
 	BytesIn         int64             `json:"bytes_in"`
+
+	BotVerifyMethod string `json:"bot_verify_method"`
+	// TLS fingerprint of the client and what waf-api made of it.
+	ClientJA4     string `json:"client_ja4"`
+	ClientStack   string `json:"client_stack"`
+	ClientVerdict string `json:"client_verdict"`
+	// Bot engine: BotScore counts the active detections, BotScoreShadow the
+	// ones in observe too; BotDetections and BotObserved are their ids.
+	BotScore       int   `json:"bot_score"`
+	BotScoreShadow int   `json:"bot_score_shadow"`
+	BotDetections  []int `json:"bot_detections"`
+	BotObserved    []int `json:"bot_observed"`
+	// What the site's bot policy decided, and why.
+	BotAction       string `json:"bot_action"`
+	BotActionReason string `json:"bot_action_reason"`
+	BotChallenge    string `json:"bot_challenge"` // issued | solved | failed
+	// BlockRef is the reference the visitor saw on the block page.
+	BlockRef string `json:"block_ref"`
 }
 
 // LogQuery filters GET /logs. Zero values are omitted. Status, BlockSource and
 // AttackType take comma-separated lists, with "!" in front to negate.
 type LogQuery struct {
+	Ref         string // a block page reference; the whole "Forbidden - ref: …" line works too
 	Action      string // allowed | blocked | logged
 	IP          string
 	Country     string
@@ -229,13 +269,15 @@ type LogQuery struct {
 	BotCategory string
 	BotName     string
 	BotVerified string
-	MinScore    int
-	MaxScore    int
-	From, To    time.Time
-	OrderBy     string // timestamp | score
-	OrderDir    string // asc | desc
-	Limit       int    // the API caps it at 200
-	Offset      int
+	// BotDetection is the id of a bot engine detection (1010, 1011…).
+	BotDetection int
+	MinScore     int
+	MaxScore     int
+	From, To     time.Time
+	OrderBy      string // timestamp | score
+	OrderDir     string // asc | desc
+	Limit        int    // the API caps it at 200
+	Offset       int
 }
 
 func (q LogQuery) values() url.Values {
@@ -250,6 +292,7 @@ func (q LogQuery) values() url.Values {
 			v.Set(k, strconv.Itoa(n))
 		}
 	}
+	set("ref", q.Ref)
 	set("action", q.Action)
 	set("ip", q.IP)
 	set("country", q.Country)
@@ -265,6 +308,7 @@ func (q LogQuery) values() url.Values {
 	set("bot_category", q.BotCategory)
 	set("bot_name", q.BotName)
 	set("bot_verified", q.BotVerified)
+	setInt("bot_detection", q.BotDetection)
 	setInt("min_score", q.MinScore)
 	setInt("max_score", q.MaxScore)
 	if !q.From.IsZero() {
@@ -299,6 +343,56 @@ func (c *WAFClient) QueryLogs(ctx context.Context, siteID string, q LogQuery) (*
 		return nil, err
 	}
 	return &out, nil
+}
+
+// BlockRefSite is the site a block reference belongs to.
+type BlockRefSite struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Domains []string `json:"domains"`
+}
+
+// BlockRefResult is the request behind a block page.
+type BlockRefResult struct {
+	Ref  string       `json:"ref"`
+	Site BlockRefSite `json:"site"`
+	Log  RequestLog   `json:"log"`
+}
+
+// FindBlockRef looks for the request behind a block page reference in every
+// site of the caller's account (staff: every site). ref can be the bare
+// reference or the whole "Forbidden - ref: …" line. A reference of another
+// account answers 404, like one that does not exist. Requests take about a
+// minute to show up and are kept 30 days; 429s and the bot challenge page
+// carry no reference.
+func (c *WAFClient) FindBlockRef(ctx context.Context, ref string) (*BlockRefResult, error) {
+	var out BlockRefResult
+	if err := c.do(ctx, http.MethodGet, "/api/v1/block-refs/"+url.PathEscape(ref), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// BotStats classifies the traffic of a period by kind of client (AI crawler,
+// search engine, SEO tool, other bot, human), from the User-Agent classified at
+// ingestion. Zero from/to: the last 24 hours. Raw JSON, waf-api's BotStats.
+func (c *WAFClient) BotStats(ctx context.Context, siteID string, from, to time.Time) (json.RawMessage, error) {
+	v := url.Values{}
+	if !from.IsZero() {
+		v.Set("from", from.UTC().Format(time.RFC3339))
+	}
+	if !to.IsZero() {
+		v.Set("to", to.UTC().Format(time.RFC3339))
+	}
+	path := "/api/v1/tenants/" + url.PathEscape(siteID) + "/logs/bots"
+	if len(v) > 0 {
+		path += "?" + v.Encode()
+	}
+	var out json.RawMessage
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GetLog returns one request log in full.
@@ -353,6 +447,35 @@ func (c *WAFClient) AnalyticsSummary(ctx context.Context, siteID string, q Analy
 	if v := q.values(); len(v) > 0 {
 		path += "?" + v.Encode()
 	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// TimeSeriesKinds are the series of AnalyticsTimeSeries: actions (allowed,
+// below_threshold, would_block, blocked), status_class (2xx…5xx), block_source
+// (one series per source), latency (p50, p95, p99 in ms) and bandwidth
+// (bytes_out, bytes_in).
+var TimeSeriesKinds = []string{"actions", "status_class", "block_source", "latency", "bandwidth"}
+
+// AnalyticsTimeSeries returns a series over the period in buckets of step
+// (whole minutes: "5m", "1h", "1d"; empty lets waf-api pick one for the
+// period). series empty means "actions". Raw JSON, waf-api's TimeSeries:
+// series, step, buckets and data.
+func (c *WAFClient) AnalyticsTimeSeries(ctx context.Context, siteID, series, step string, q AnalyticsQuery) (json.RawMessage, error) {
+	v := q.values()
+	if series != "" {
+		v.Set("series", series)
+	}
+	if step != "" {
+		v.Set("step", step)
+	}
+	path := "/api/v1/tenants/" + url.PathEscape(siteID) + "/analytics/timeseries"
+	if len(v) > 0 {
+		path += "?" + v.Encode()
+	}
+	var out json.RawMessage
 	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return nil, err
 	}
