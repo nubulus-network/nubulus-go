@@ -106,3 +106,72 @@ func TestWAFTopAndErrors(t *testing.T) {
 		t.Fatalf("a missing site must be a typed 404, got %v", err)
 	}
 }
+
+func TestWAFFindBlockRef(t *testing.T) {
+	waf := wafServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"/api/v1/block-refs/Forbidden - ref: 2eac011b": func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"ref":"2eac011b","site":{"id":"t1","name":"Tienda","domains":["tienda.example"]},"log":{"id":"l1","block_ref":"2eac011b","block_source":"bot_policy","bot_action":"block","bot_detections":[1010,1011]}}`))
+		},
+	})
+	res, err := waf.FindBlockRef(context.Background(), "Forbidden - ref: 2eac011b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Site.ID != "t1" || res.Log.BlockRef != "2eac011b" || res.Log.BotAction != "block" || len(res.Log.BotDetections) != 2 {
+		t.Fatalf("FindBlockRef: %+v", res)
+	}
+	if _, err := waf.FindBlockRef(context.Background(), "nada"); !IsNotFound(err) {
+		t.Fatalf("an unknown reference must be a typed 404, got %v", err)
+	}
+}
+
+func TestWAFQueryLogsRefAndBotDetection(t *testing.T) {
+	waf := wafServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"/api/v1/tenants/t1/logs": func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("ref") != "2eac011b" || q.Get("bot_detection") != "1010" {
+				t.Errorf("query: %s", r.URL.RawQuery)
+			}
+			w.Write([]byte(`{"data":[],"total":0}`))
+		},
+	})
+	if _, err := waf.QueryLogs(context.Background(), "t1", LogQuery{Ref: "2eac011b", BotDetection: 1010}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWAFTimeSeriesBotsAndDiff(t *testing.T) {
+	waf := wafServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"/api/v1/tenants/t1/analytics/timeseries": func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("series") != "latency" || q.Get("step") != "1h" || q.Get("range") != "24h" {
+				t.Errorf("timeseries query: %s", r.URL.RawQuery)
+			}
+			w.Write([]byte(`{"series":"latency","step":"1h","buckets":[],"data":[]}`))
+		},
+		"/api/v1/tenants/t1/logs/bots": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery != "" {
+				t.Errorf("zero times must not be sent: %s", r.URL.RawQuery)
+			}
+			w.Write([]byte(`{"total":3}`))
+		},
+		"/api/v1/tenants/t1/config/versions/5/diff": func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("against") != "9" {
+				t.Errorf("diff query: %s", r.URL.RawQuery)
+			}
+			w.Write([]byte(`{"from":9,"to":5,"changes":[{"section":"engine","op":"update","field":"paranoia_level","from":2,"to":1}]}`))
+		},
+	})
+	ctx := context.Background()
+	raw, err := waf.AnalyticsTimeSeries(ctx, "t1", "latency", "1h", AnalyticsQuery{Range: "24h"})
+	if err != nil || !strings.Contains(string(raw), `"latency"`) {
+		t.Fatalf("AnalyticsTimeSeries: %s %v", raw, err)
+	}
+	if raw, err := waf.BotStats(ctx, "t1", time.Time{}, time.Time{}); err != nil || !strings.Contains(string(raw), "total") {
+		t.Fatalf("BotStats: %s %v", raw, err)
+	}
+	d, err := waf.DiffConfigVersions(ctx, "t1", 5, 9)
+	if err != nil || d.From != 9 || d.To != 5 || d.Changes[0].Field != "paranoia_level" {
+		t.Fatalf("DiffConfigVersions: %+v %v", d, err)
+	}
+}
