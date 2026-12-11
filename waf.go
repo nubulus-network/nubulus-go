@@ -248,6 +248,22 @@ type RequestLog struct {
 	BotChallenge    string `json:"bot_challenge"` // issued | solved | failed
 	// BlockRef is the reference the visitor saw on the block page.
 	BlockRef string `json:"block_ref"`
+	// Signatures are the attack signatures the request matched, computed when
+	// it is read. Only GetLog and FindBlockRef fill them, not QueryLogs.
+	Signatures []LogSignature `json:"signatures,omitempty"`
+}
+
+// LogSignature is one attack signature a request matched (waf-api RFC 0020).
+type LogSignature struct {
+	ID       string   `json:"id"`
+	Family   string   `json:"family"`
+	Name     string   `json:"name"`
+	Location string   `json:"location"` // URI, Body, Headers, Cookies…
+	Label    string   `json:"label"`    // name, location when it matters, CVEs
+	CVE      []string `json:"cve,omitempty"`
+	// Signal: only WAF rules under the threshold matched, no attack. Only
+	// platform staff get these.
+	Signal bool `json:"signal,omitempty"`
 }
 
 // LogQuery filters GET /logs. Zero values are omitted. Status, BlockSource and
@@ -271,13 +287,18 @@ type LogQuery struct {
 	BotVerified string
 	// BotDetection is the id of a bot engine detection (1010, 1011…).
 	BotDetection int
-	MinScore     int
-	MaxScore     int
-	From, To     time.Time
-	OrderBy      string // timestamp | score
-	OrderDir     string // asc | desc
-	Limit        int    // the API caps it at 200
-	Offset       int
+	// Signature takes attack signature ids (AttackSignatures), comma
+	// separated. No negation. Signals, honoured only for platform staff, also
+	// counts the requests where the signature was only a signal.
+	Signature string
+	Signals   bool
+	MinScore  int
+	MaxScore  int
+	From, To  time.Time
+	OrderBy   string // timestamp | score
+	OrderDir  string // asc | desc
+	Limit     int    // the API caps it at 200
+	Offset    int
 }
 
 func (q LogQuery) values() url.Values {
@@ -309,6 +330,10 @@ func (q LogQuery) values() url.Values {
 	set("bot_name", q.BotName)
 	set("bot_verified", q.BotVerified)
 	setInt("bot_detection", q.BotDetection)
+	set("signature", q.Signature)
+	if q.Signals {
+		v.Set("signals", "true")
+	}
 	setInt("min_score", q.MinScore)
 	setInt("max_score", q.MaxScore)
 	if !q.From.IsZero() {
@@ -500,4 +525,90 @@ func (c *WAFClient) AnalyticsTop(ctx context.Context, siteID, dimension string, 
 		return nil, err
 	}
 	return out, nil
+}
+
+// ThreatOutcomes are what happened to the requests of a threat, in display
+// order: blocked (the edge stopped it), rejected (origin 4xx), error (origin
+// 5xx), redirect (3xx), generic (a 2xx the size of the host's generic answer:
+// an SPA fallback or a soft 404), served (any other 2xx: worth a look, not
+// proof of success) and unknown (no status).
+var ThreatOutcomes = []string{"blocked", "rejected", "error", "redirect", "generic", "served", "unknown"}
+
+// ThreatItem is one attack signature at one location over a period.
+type ThreatItem struct {
+	ID       string   `json:"id"`
+	Family   string   `json:"family"`
+	Name     string   `json:"name"`
+	Location string   `json:"location"`
+	Label    string   `json:"label"`
+	CVE      []string `json:"cve,omitempty"`
+	Requests int64    `json:"requests"`
+	// Signals and Signal (only signals, no attack) come with signals=true,
+	// which only platform staff may ask for.
+	Signals   int64            `json:"signals,omitempty"`
+	Signal    bool             `json:"signal,omitempty"`
+	Outcomes  map[string]int64 `json:"outcomes"`
+	IPs       int64            `json:"ips"`
+	FirstSeen time.Time        `json:"first_seen"`
+	LastSeen  time.Time        `json:"last_seen"`
+	// Share is Requests over Threats.Total.
+	Share float64 `json:"share"`
+	// LogsFilter are the QueryLogs parameters that list these requests.
+	LogsFilter map[string]string `json:"logs_filter"`
+}
+
+// Threats answers AnalyticsThreats.
+type Threats struct {
+	From time.Time `json:"from"`
+	To   time.Time `json:"to"`
+	// Total is the requests with at least one counted signature; a request
+	// can carry several.
+	Total   int64        `json:"total"`
+	Signals bool         `json:"signals"`
+	Items   []ThreatItem `json:"items"`
+}
+
+// AnalyticsThreats returns the attacks a site received in a period, by attack
+// signature, classified when the logs are read: also the traffic that was let
+// through. signals (platform staff only; 403 for anyone else) adds the
+// signatures matched only by WAF rules under the threshold. The end of the
+// period is rounded up to 5 minutes and the answer is cached that long.
+func (c *WAFClient) AnalyticsThreats(ctx context.Context, siteID string, q AnalyticsQuery, signals bool) (*Threats, error) {
+	v := q.values()
+	if signals {
+		v.Set("signals", "true")
+	}
+	path := "/api/v1/tenants/" + url.PathEscape(siteID) + "/analytics/threats"
+	if len(v) > 0 {
+		path += "?" + v.Encode()
+	}
+	var out Threats
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// AttackSignature is one entry of the attack signature catalog. Patterns and
+// the WAF rules behind each signature are for platform staff only and are not
+// part of this type.
+type AttackSignature struct {
+	ID          string   `json:"id"`
+	Family      string   `json:"family"`
+	Name        string   `json:"name"`
+	CVE         []string `json:"cve,omitempty"`
+	Description string   `json:"description"`
+	Location    string   `json:"location"`
+}
+
+// AttackSignatures returns the attack signature catalog and its families.
+func (c *WAFClient) AttackSignatures(ctx context.Context) ([]AttackSignature, []string, error) {
+	var out struct {
+		Signatures []AttackSignature `json:"signatures"`
+		Families   []string          `json:"families"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/attack-signatures", nil, &out); err != nil {
+		return nil, nil, err
+	}
+	return out.Signatures, out.Families, nil
 }
