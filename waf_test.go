@@ -175,3 +175,71 @@ func TestWAFTimeSeriesBotsAndDiff(t *testing.T) {
 		t.Fatalf("DiffConfigVersions: %+v %v", d, err)
 	}
 }
+
+func TestWAFThreatsAndSignatures(t *testing.T) {
+	waf := wafServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"/api/v1/tenants/t1/analytics/threats": func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("range") != "7d" || q.Get("host") != "tienda.example" {
+				t.Errorf("query: %s", r.URL.RawQuery)
+			}
+			if q.Has("signals") != (q.Get("signals") == "true") {
+				t.Errorf("signals must be true or absent: %s", r.URL.RawQuery)
+			}
+			if q.Get("signals") == "true" {
+				w.WriteHeader(http.StatusForbidden)
+				w.Write([]byte(`{"error":"FORBIDDEN","message":"staff only"}`))
+				return
+			}
+			w.Write([]byte(`{"from":"2026-12-04T16:30:00Z","to":"2026-12-11T16:30:00Z","total":3,"signals":false,"items":[` +
+				`{"id":"disclosure-env","family":"disclosure","name":"Environment File - Information Disclosure","location":"URI",` +
+				`"label":"Environment File - Information Disclosure","requests":3,"outcomes":{"blocked":2,"served":1},"ips":2,` +
+				`"first_seen":"2026-12-05T10:00:00Z","last_seen":"2026-12-10T10:00:00Z","share":1,` +
+				`"logs_filter":{"from":"2026-12-04T16:30:00Z","to":"2026-12-11T16:30:00Z","signature":"disclosure-env"}}]}`))
+		},
+		"/api/v1/attack-signatures": func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"signatures":[{"id":"disclosure-env","family":"disclosure","name":"Environment File - Information Disclosure",` +
+				`"description":"Requests for .env files.","location":"URI"}],"families":["sqli","disclosure"]}`))
+		},
+	})
+	ctx := context.Background()
+	th, err := waf.AnalyticsThreats(ctx, "t1", AnalyticsQuery{Range: "7d", Host: "tienda.example"}, false)
+	if err != nil || th.Total != 3 || len(th.Items) != 1 {
+		t.Fatalf("AnalyticsThreats: %+v %v", th, err)
+	}
+	it := th.Items[0]
+	if it.ID != "disclosure-env" || it.Outcomes["served"] != 1 || it.LogsFilter["signature"] != "disclosure-env" || it.LastSeen.Day() != 10 {
+		t.Fatalf("item: %+v", it)
+	}
+	if _, err := waf.AnalyticsThreats(ctx, "t1", AnalyticsQuery{Range: "7d", Host: "tienda.example"}, true); StatusOf(err) != http.StatusForbidden {
+		t.Fatalf("signals for a customer must be a typed 403, got %v", err)
+	}
+	sigs, fams, err := waf.AttackSignatures(ctx)
+	if err != nil || len(sigs) != 1 || sigs[0].Description == "" || len(fams) != 2 {
+		t.Fatalf("AttackSignatures: %+v %v %v", sigs, fams, err)
+	}
+}
+
+func TestWAFLogSignatures(t *testing.T) {
+	waf := wafServer(t, map[string]func(http.ResponseWriter, *http.Request){
+		"/api/v1/tenants/t1/logs": func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if q.Get("signature") != "disclosure-env,sqli-delay" || q.Get("signals") != "true" {
+				t.Errorf("query: %s", r.URL.RawQuery)
+			}
+			w.Write([]byte(`{"data":[],"total":0}`))
+		},
+		"/api/v1/tenants/t1/logs/l1": func(w http.ResponseWriter, r *http.Request) {
+			w.Write([]byte(`{"id":"l1","path":"/.env","signatures":[{"id":"disclosure-env","family":"disclosure","name":"Environment File - Information Disclosure",` +
+				`"location":"URI","label":"Environment File - Information Disclosure"},{"id":"rce-command","location":"URI","signal":true}]}`))
+		},
+	})
+	ctx := context.Background()
+	if _, err := waf.QueryLogs(ctx, "t1", LogQuery{Signature: "disclosure-env,sqli-delay", Signals: true}); err != nil {
+		t.Fatal(err)
+	}
+	l, err := waf.GetLog(ctx, "t1", "l1")
+	if err != nil || len(l.Signatures) != 2 || l.Signatures[0].ID != "disclosure-env" || !l.Signatures[1].Signal {
+		t.Fatalf("GetLog: %+v %v", l, err)
+	}
+}
